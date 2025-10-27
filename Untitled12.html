@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>AI Xí Ngầu Pro Max - Nâng Cao (Chạy Ngầm)</title>
+<style>
+  body { background:#000; color:#0f0; font-family: monospace; text-align:center; padding:20px; }
+  input, button, select { font-size:16px; }
+  input { width:80px; text-align:center; margin:5px; }
+  button { background:#0f0; color:#000; border:none; padding:8px 15px; cursor:pointer; font-weight:bold; }
+  button:hover { background:#9f9; }
+  #result { font-size:22px; margin-top:15px; }
+  #reason { font-size:14px; color:#0ff; margin-top:10px; white-space:pre-wrap; text-align:left; max-width:900px; margin:10px auto; }
+  #history { margin-top:15px; font-size:13px; color:#999; text-align:left; max-width:900px; margin-left:auto; margin-right:auto; }
+  #tips { margin-top:12px; color:#ffb; font-size:13px; max-width:900px; margin-left:auto; margin-right:auto; text-align:left; }
+  .badge { display:inline-block; padding:3px 8px; border-radius:12px; background:#222; color:#0f0; margin:3px; font-size:12px; }
+  #controls { margin-top:12px;}
+  .small { font-size:12px; color:#8f8; }
+</style>
+</head>
+<body>
+<h2>🎲 AI Xí Ngầu Pro Max – Toàn Diện (Nâng cao)</h2>
+
+<p>Nhập 3 con xí ngầu (1–6):</p>
+<input id="d1" type="number" min="1" max="6" placeholder="d1">
+<input id="d2" type="number" min="1" max="6" placeholder="d2">
+<input id="d3" type="number" min="1" max="6" placeholder="d3">
+<br>
+
+<div id="controls">
+  <button id="btnPredict">Dự Đoán Tiếp Theo</button>
+  <button id="btnClear">🧹 Xóa Lịch Sử</button>
+  <button id="btnSample">➕ Thêm Dữ Liệu Mẫu</button>
+</div>
+
+<div id="result"></div>
+<div id="reason"></div>
+<div id="tips"></div>
+<div id="history"></div>
+
+<script>
+/*
+  AI Xí Ngầu Pro Max - Full
+  - Deterministic prediction (no randomness)
+  - 10 pattern detectors
+  - Pro heuristics, learned rules, bankroll safety
+  - Prevent duplicate pushes when clicking predict repeatedly with same inputs
+  - All "chạy ngầm" analysis lives here (not shown in UI except summary)
+*/
+
+// ---------- Storage & init ----------
+let history = JSON.parse(localStorage.getItem('diceHistory') || '[]'); // [{sum, type, timestamp}]
+let learned = JSON.parse(localStorage.getItem('learnedRules') || '{}'); // stats, lastGood, weights
+let bankroll = Number(localStorage.getItem('bankroll') || '1000'); // giả sử
+let minBet = Number(localStorage.getItem('minBet') || '10');
+
+// init learned defaults
+if (!learned.stats) learned.stats = {winsByStrategy:{}, total:0};
+if (!learned.lastGood) learned.lastGood = null;
+if (!learned.weights) learned.weights = {
+  pattern: 1.6,
+  momentum: 1.0,
+  freq: 1.0,
+  proHeuristic: 1.2,
+  learned: 1.6
+};
+
+// utility: last history type array
+function typesArray() { return history.map(h=>h.type); }
+
+// helper deterministic chooser for ties
+function tieBreaker(candidateSides) {
+  // candidateSides: array like ["Tài","Xỉu"] (tie) -> decide deterministically by:
+  // 1) prefer learned.lastGood if in candidates
+  if (learned.lastGood && candidateSides.includes(learned.lastGood)) return learned.lastGood;
+  // 2) prefer side with higher recent frequency (last 10)
+  let last10 = typesArray().slice(-10);
+  let counts = {Tài: last10.filter(x=>x==="Tài").length, Xỉu: last10.filter(x=>x==="Xỉu").length};
+  if (counts.Tài !== counts.Xỉu) return counts.Tài > counts.Xỉu ? "Tài":"Xỉu";
+  // 3) fallback deterministic order
+  return candidateSides.sort().reverse()[0]; // ensures deterministic (Xỉu < Tài alphabetically)
+}
+
+// ---------- Pattern detection (10 loại) ----------
+function detectPatterns(typeWindow) {
+  // typeWindow: array of strings "Tài"/"Xỉu"
+  let found = []; // each: {name, subtype?, score}
+  const n = typeWindow.length;
+  const last = (k)=> typeWindow.slice(-k);
+  const allSame = (arr)=> arr.length>0 && arr.every(v=>v===arr[0]);
+
+  // 1. Cầu bệt (streaks >=3)
+  for (let len=3; len<=6; len++){
+    let tail = last(len);
+    if (tail.length===len && allSame(tail)) {
+      found.push({name:"Cầu bệt", subtype: tail[0], score: 3 + Math.min(3, len-3)});
+    }
+  }
+
+  // 2. Cầu xen kẽ (ABAB)
+  if (n>=4) {
+    let alt=true;
+    for (let i=2;i<n;i++){
+      if (typeWindow[i] === typeWindow[i-2]) { alt=false; break; }
+    }
+    if (alt && typeWindow[0]!==typeWindow[1]) found.push({name:"Cầu xen kẽ", score:3});
+  }
+
+  // 3. Cầu 2-1 (A A B)
+  if (n>=3) {
+    let tail3 = last(3);
+    if (tail3[0]===tail3[1] && tail3[2]!==tail3[0]) found.push({name:"Cầu 2-1 (AAB)", subtype:tail3.join("-"), score:2.5});
+  }
+
+  // 4. Cầu gia tăng/giảm (tần suất thay đổi trong cửa sổ)
+  if (n>=6) {
+    let half = Math.floor(n/2);
+    let a = typeWindow.slice(0,half), b = typeWindow.slice(half);
+    let tA = a.filter(x=>x==="Tài").length, tB = b.filter(x=>x==="Tài").length;
+    if (tB >= tA + 2) found.push({name:"Cầu gia tăng Tài", score:1.6});
+    if (tB <= tA - 2) found.push({name:"Cầu gia tăng Xỉu", score:1.6});
+  }
+
+  // 5. Cầu gãy (chuỗi dài >=5 có khuynh hướng gãy)
+  if (n>=5 && allSame(last(5))) found.push({name:"Cầu gãy (chuỗi dài)", subtype:last(1)[0], score:2.8});
+
+  // 6. Cầu đảo (sắp đảo): nhiều cùng trước đó (5) rồi thay đổi 1 => có khả năng đảo tiếp
+  if (n>=6 && allSame(typeWindow.slice(-6, -1))) found.push({name:"Cầu đảo (sắp đảo)", score:2.0});
+
+  // 7. Cầu kỹ thuật (motif xuất hiện >=2 lần)
+  let motifs = {};
+  for (let L=2; L<=4; L++){
+    for (let i=0;i+L<=n;i++){
+      let motif = typeWindow.slice(i,i+L).join("-");
+      motifs[motif] = (motifs[motif]||0) + 1;
+    }
+  }
+  for (let m in motifs) if (motifs[m] >= 2) found.push({name:"Cầu kỹ thuật", subtype:m, score:1.2 + (motifs[m]-1)*0.3});
+
+  // 8. Cầu bắt chuỗi ngắn (lặp chuỗi 3-4)
+  for (let L=3; L<=4; L++){
+    let tail = last(L).join("-");
+    if (motifs[tail] >= 2) found.push({name:"Cầu bắt chuỗi ngắn", subtype: tail, score:1.6});
+  }
+
+  // 9. Cầu bệt đôi (double-streak)
+  if (n>=6) {
+    let half = Math.floor(n/2);
+    if (allSame(typeWindow.slice(0,half)) && allSame(typeWindow.slice(half)) && typeWindow[0] !== typeWindow[half]) {
+      found.push({name:"Cầu bệt đôi", score:2.0});
+    }
+  }
+
+  // 10. Cầu ngẫu nhiên/flat
+  if (found.length===0) found.push({name:"Cầu ngẫu nhiên/flat", score:0.5});
+
+  return found;
+}
+
+// ---------- Pro heuristics (mẹo cao thủ, chạy ngầm) ----------
+function proHeuristics(types) {
+  // trả về adjustments cho Tài/Xỉu và explanation lines
+  const lastN = types.slice(-12);
+  let adj = {Tài:0, Xỉu:0, notes:[]};
+
+  // chuỗi bệt >=4 -> tăng khả năng đảo (đặt vào đối diện)
+  if (lastN.length >= 4 && lastN.slice(-4).every(v=>v===lastN[lastN.length-1])) {
+    let tail = lastN[lastN.length-1];
+    adj[ tail==="Tài" ? "Xỉu":"Tài" ] += 2.2;
+    adj.notes.push("Pro: Chuỗi bệt 4 -> khả năng đảo tăng.");
+  }
+
+  // xen kẽ -> ưu tiên giữ chu kỳ
+  if (lastN.length >= 4) {
+    let alt=true;
+    for (let i=2;i<lastN.length;i++) if (lastN[i] === lastN[i-2]) { alt=false; break; }
+    if (alt) {
+      let predicted = lastN[lastN.length-1];
+      adj[predicted] += 1.4;
+      adj.notes.push("Pro: Cầu xen kẽ -> ưu tiên cửa giữ chu kỳ.");
+    }
+  }
+
+  // áp đảo 7/10 -> nhẹ ưu tiên đối lập (đợi đảo)
+  let last10 = lastN.slice(-10);
+  if (last10.length >= 6) {
+    let t = last10.filter(x=>x==="Tài").length, x = last10.filter(x=>x==="Xỉu").length;
+    if (t >= 7) { adj.Xỉu += 1.0; adj.notes.push("Pro: Tài áp đảo 7/10 -> nhẹ ưu tiên Xỉu."); }
+    if (x >= 7) { adj.Tài += 1.0; adj.notes.push("Pro: Xỉu áp đảo 7/10 -> nhẹ ưu tiên Tài."); }
+  }
+
+  return adj;
+}
+
+// ---------- Core scoring & prediction ----------
+function computeScoresAndChoose(types) {
+  // types: array history types (without current input appended yet)
+  // We'll compute scores deterministically and return an object {prediction, confidence, reason, betSuggestion}
+  let windowForPattern = types.slice(-14);
+  let patterns = detectPatterns(windowForPattern); // array
+  let scores = {Tài:0, Xỉu:0};
+  let reasons = [];
+
+  // pattern contributions
+  patterns.forEach(p=>{
+    let base = p.score || 0.5;
+    // map pattern effect to sides
+    if (p.name === "Cầu bệt") {
+      // if bệt X in tail -> slight cont to same but stronger to opposite (pro expects gãy)
+      let tailSide = p.subtype;
+      scores[tailSide] += base * 0.6 * learned.weights.pattern;
+      scores[ tailSide === "Tài" ? "Xỉu" : "Tài" ] += base * 1.1 * learned.weights.pattern;
+      reasons.push(`Pattern: ${p.name} (${tailSide}) => +${(base*0.6*learned.weights.pattern).toFixed(2)} ${tailSide}, +${(base*1.1*learned.weights.pattern).toFixed(2)} đối lập`);
+    } else if (p.name === "Cầu xen kẽ") {
+      let next = types.slice(-1)[0] || "Tài";
+      // prefer repeat of last for xen kẽ
+      scores[next] += base * 1.2 * learned.weights.pattern;
+      reasons.push(`Pattern: ${p.name} => ưu tiên giữ chu kỳ (${next})`);
+    } else if (p.name === "Cầu 2-1 (AAB)") {
+      // add balanced influence
+      let tailParts = (p.subtype || "").split("-");
+      if (tailParts.length===3) {
+        scores[tailParts[0]] += base * 1.0 * learned.weights.pattern;
+        scores[tailParts[2]] += base * 0.8 * learned.weights.pattern;
+        reasons.push(`Pattern: ${p.name} (${p.subtype})`);
+      } else {
+        scores["Tài"] += base*0.5; scores["Xỉu"] += base*0.5;
+      }
+    } else if (p.name.includes("gia tăng")) {
+      if (p.name.includes("Tài")) scores.Tài += base * learned.weights.pattern;
+      else scores.Xỉu += base * learned.weights.pattern;
+      reasons.push(`Pattern: ${p.name}`);
+    } else if (p.name.includes("gãy")) {
+      let tail = types.slice(-1)[0];
+      let opp = tail === "Tài" ? "Xỉu":"Tài";
+      scores[opp] += base * 1.3 * learned.weights.pattern;
+      reasons.push(`Pattern: ${p.name} => ưu tiên đảo (${opp})`);
+    } else if (p.name === "Cầu kỹ thuật" || p.name === "Cầu bắt chuỗi ngắn") {
+      // use subtype to bias
+      if (p.subtype && p.subtype.includes("Tài")) scores.Tài += base * learned.weights.pattern;
+      else if (p.subtype && p.subtype.includes("Xỉu")) scores.Xỉu += base * learned.weights.pattern;
+      else { scores.Tài += base*0.6; scores.Xỉu += base*0.6; }
+      reasons.push(`Pattern: ${p.name} ${p.subtype?("("+p.subtype+")"):""}`);
+    } else if (p.name === "Cầu bệt đôi") {
+      // slight favor of next expected
+      scores.Tài += base*0.8; scores.Xỉu += base*0.8;
+      reasons.push(`Pattern: ${p.name}`);
+    } else if (p.name === "Cầu ngẫu nhiên/flat") {
+      reasons.push("Pattern: Không rõ cầu (flat).");
+    }
+  });
+
+  // frequency + momentum (recent counts)
+  let last10 = types.slice(-10);
+  let t10 = last10.filter(x=>x==="Tài").length, x10 = last10.filter(x=>x==="Xỉu").length;
+  scores.Tài += (t10 - x10) * 0.12 * learned.weights.freq;
+  scores.Xỉu += (x10 - t10) * 0.12 * learned.weights.freq;
+  reasons.push(`Momentum: last10 Tài=${t10}, Xỉu=${x10}`);
+
+  // pro heuristics
+  let pro = proHeuristics(types);
+  scores.Tài += pro.Tài * learned.weights.proHeuristic;
+  scores.Xỉu += pro.Xỉu * learned.weights.proHeuristic;
+  if (pro.notes.length) reasons.push("Pro notes: " + pro.notes.join(" | "));
+
+  // learned bias (lastGood)
+  if (learned.lastGood) {
+    scores[learned.lastGood] += learned.weights.learned * 1.2;
+    reasons.push(`Học: ưu tiên cửa lastGood=${learned.lastGood}`);
+  }
+
+  // final normalization & confidence
+  let rawT = scores.Tài, rawX = scores.Xỉu;
+  let absSum = Math.abs(rawT) + Math.abs(rawX) + 1e-9;
+  let confidence = Math.abs(rawT - rawX) / (absSum); // 0..1
+  let winner = rawT > rawX ? "Tài" : (rawX > rawT ? "Xỉu" : tieBreaker(["Tài","Xỉu"]));
+
+  // safety: if confidence low, prefer lastGood or No-Bet
+  let safeThreshold = 0.18;
+  let suggestion = {action:"Bet", side:winner, amount: minBet, note:[]};
+  if (confidence < safeThreshold) {
+    if (learned.lastGood) {
+      suggestion.side = learned.lastGood;
+      suggestion.amount = minBet;
+      suggestion.note.push("Độ tin cậy thấp -> dùng mẹo học (lastGood).");
+    } else {
+      suggestion.action = "No Bet";
+      suggestion.note.push(`Độ tin cậy thấp (${confidence.toFixed(2)}) -> khuyến nghị không đặt.`);
+    }
+  } else {
+    // compute amount proportional but capped
+    let riskFactor = 1 + (confidence - 0.3) * 2.2; // deterministic
+    riskFactor = Math.max(0.5, Math.min(2.5, riskFactor));
+    suggestion.amount = Math.max(minBet, Math.round(minBet * riskFactor));
+    if (bankroll < suggestion.amount) suggestion.amount = Math.max(minBet, Math.round(bankroll * 0.1));
+    suggestion.note.push(`Độ tin cậy: ${Math.round(confidence*100)}% -> gợi ý cược ${suggestion.amount}`);
+  }
+
+  // ensure "đánh nào ăn chắc": if winner is opposite of immediate strong pattern (like short streak) and bankroll small -> reduce or no-bet
+  // (already handled by confidence + learned)
+
+  return {
+    prediction: winner,
+    confidence: confidence,
+    reasons: reasons,
+    scores: {Tài:rawT, Xỉu:rawX},
+    suggestion: suggestion
+  };
+}
+
+// ---------- Public functions ----------
+function getInputTriplet() {
+  let d1 = Number(document.getElementById('d1').value);
+  let d2 = Number(document.getElementById('d2').value);
+  let d3 = Number(document.getElementById('d3').value);
+  if (![d1,d2,d3].every(v=>Number.isInteger(v) && v>=1 && v<=6)) return null;
+  return {d1,d2,d3, sum: d1+d2+d3, type: (d1+d2+d3 >= 11) ? "Tài" : "Xỉu"};
+}
+
+// avoid pushing duplicates if same roll already last in history
+function pushHistoryIfNew(entry) {
+  let last = history[history.length-1];
+  if (last && last.sum === entry.sum && last.type === entry.type) {
+    // same, do not push again
+    return false;
+  }
+  history.push(entry);
+  // cap history at 500
+  if (history.length > 500) history.shift();
+  localStorage.setItem('diceHistory', JSON.stringify(history));
+  return true;
+}
+
+// update learned rules after we know true result and what was predicted previously
+function updateLearning(recordPrediction, actualType) {
+  // recordPrediction: {predictSide, confidence}
+  if (!recordPrediction) return;
+  learned.stats.total = (learned.stats.total||0) + 1;
+  let win = (recordPrediction.predictSide === actualType);
+  let key = recordPrediction.predictSide + (win ? "_win":"_loss");
+  learned.stats.winsByStrategy[key] = (learned.stats.winsByStrategy[key]||0) + 1;
+  if (win) {
+    // if prediction was correct, promote it as lastGood
+    learned.lastGood = recordPrediction.predictSide;
+  } else {
+    // if wrong, maybe demote
+    // keep lastGood as-is or clear if repeated losses
+    // (simplified)
+  }
+  localStorage.setItem('learnedRules', JSON.stringify(learned));
+}
+
+// main predict function
+let lastPredictCache = null; // cache prediction for same input to avoid changes on repeated press
+function predict() {
+  let trip = getInputTriplet();
+  if (!trip) return alert("Nhập số hợp lệ (1–6) cho cả 3 con xí ngầu.");
+
+  // If last history entry equals this roll, do not push duplicate; else push it (the user's input is considered an observed roll)
+  let pushed = pushHistoryIfNew({sum:trip.sum, type:trip.type, timestamp: Date.now()});
+
+  // Build analysis input: use current history (after pushing)
+  let types = typesArray();
+
+  // Deterministic caching: if same trip and same history snapshot then reuse lastPredictCache
+  // We identify snapshot by last history length and last item checksum
+  let snapshotKey = JSON.stringify({sum: trip.sum, lastLen: history.length, lastItem: history[history.length-1] || null});
+  if (lastPredictCache && lastPredictCache.key === snapshotKey) {
+    // show cached
+    renderPrediction(lastPredictCache.result, trip);
+    return;
+  }
+
+  // compute
+  let analysis = computeScoresAndChoose(types);
+  // Build a recordPrediction object for learning update: we only learn from next user call to record actual result.
+  let recordPrediction = {predictSide: analysis.prediction, confidence: analysis.confidence};
+
+  // Save the prediction in cache
+  lastPredictCache = {key: snapshotKey, result: {analysis, recordPrediction}};
+
+  // Update learning using the newly observed roll as actual result of previous prediction.
+  // NOTE: this implements online learning: the prediction we display now is considered the "next" prediction;
+  // but we can update learned rules using the most recent prediction we made earlier (stored in learned.lastPredict).
+  // For simplicity: store last displayed prediction; when a new observed roll arrives, update learned using the stored lastPredict.
+  if (learned.lastPredict) {
+    updateLearning(learned.lastPredict, trip.type); // treat this trip.type as result of prev prediction
+  }
+  // store current as lastPredict, to be learned next time
+  learned.lastPredict = recordPrediction;
+  learned.lastPredictTime = Date.now();
+  localStorage.setItem('learnedRules', JSON.stringify(learned));
+
+  renderPrediction({analysis, recordPrediction}, trip);
+}
+
+function renderPrediction(cached, trip) {
+  let analysis = cached.analysis;
+  let suggestion = analysis.suggestion;
+  // Show single deterministic result
+  document.getElementById('result').innerHTML = `🔮 Dự đoán: <b>${analysis.prediction}</b>  <span class="small">(${Math.round(analysis.confidence*100)}% tin cậy)</span>`;
+  // Build reason text (professional, clear)
+  let reasonText = `📘 Lý do (tóm tắt chuyên nghiệp):\n`;
+  reasonText += `- Kết quả quan sát hiện tại: ${trip.d1} + ${trip.d2} + ${trip.d3} = ${trip.sum} → ${trip.type}\n`;
+  reasonText += `- Điểm tổng: Tài=${analysis.scores.Tài.toFixed(2)}, Xỉu=${analysis.scores.Xỉu.toFixed(2)}\n`;
+  reasonText += `- Phát hiện mẫu: \n    • ` + (detectPatterns(typesArray().slice(-14)).map(p => p.name + (p.subtype ? "("+p.subtype+")":"")).join(" | ")) + "\n";
+  reasonText += `- Chi tiết: \n    • ` + analysis.reasons.join("\n    • ") + "\n";
+  reasonText += `- Đề xuất cược: ${suggestion.action} ${suggestion.side || ""} ${suggestion.amount ? "- Số tiền gợi ý: "+suggestion.amount : ""}\n`;
+  if (suggestion.note && suggestion.note.length) reasonText += "    • " + suggestion.note.join(" | ") + "\n";
+  reasonText += `\nGhi chú: Hệ thống 'chạy ngầm' tích hợp mẹo cao thủ, phân tích 10 loại cầu, và chỉ chọn 1 kết quả duy nhất (deterministic).`;
+
+  document.getElementById('reason').innerText = reasonText;
+
+  // Tips: show some professional tips (short)
+  let tips = `💡 Mẹo & chiến thuật của cao thủ (tóm tắt):\n`;
+  tips += "- Khi chuỗi bệt >=4, thường có khả năng đảo; nhưng không đặt lớn nếu vốn nhỏ.\n";
+  tips += "- Cầu xen kẽ thường giữ chu kỳ ngắn; high-confidence khi pattern lặp rõ.\n";
+  tips += "- Quản lý vốn: chỉ cược một phần nhỏ bankroll khi confidence < 0.4.\n";
+  tips += "- Học từ lịch sử: hệ thống sẽ ưu tiên 'lastGood' nếu chiến thuật trước thắng.\n";
+  tips += "- Luôn xem 'Đề xuất cược' và cân nhắc kỹ trước khi đặt tiền thật.\n";
+  document.getElementById('tips').innerText = tips;
+
+  updateHistoryDisplay();
+}
+
+// update history UI
+function updateHistoryDisplay() {
+  let lines = history.slice(-50).map(h => {
+    let t = new Date(h.timestamp);
+    return `${t.toLocaleString()} — sum:${h.sum} — ${h.type}`;
+  }).reverse();
+  document.getElementById('history').innerText = "Lịch sử (mới nhất ở trên):\n" + lines.join("\n");
+}
+
+// clear history
+function clearHistory() {
+  if (!confirm("Xác nhận xóa toàn bộ lịch sử và học?")) return;
+  history = [];
+  learned = {stats:{}, lastGood:null, weights:learned.weights || {pattern:1.6,momentum:1.0,freq:1.0,proHeuristic:1.2,learned:1.6}};
+  localStorage.removeItem('diceHistory');
+  localStorage.removeItem('learnedRules');
+  document.getElementById('result').innerText = "";
+  document.getElementById('reason').innerText = "";
+  document.getElementById('tips').innerText = "Đã xóa lịch sử.";
+  document.getElementById('history').innerText = "";
+}
+
+// add sample data for testing
+function addSampleData() {
+  // a small deterministic sample sequence to see patterns
+  let sample = [
+    {sum:12,type:"Tài"},{sum:13,type:"Tài"},{sum:14,type:"Tài"},
+    {sum:4,type:"Xỉu"},{sum:5,type:"Xỉu"},{sum:12,type:"Tài"},
+    {sum:11,type:"Tài"},{sum:3,type:"Xỉu"},{sum:9,type:"Xỉu"},
+    {sum:13,type:"Tài"},{sum:15,type:"Tài"}
+  ];
+  for (let s of sample) {
+    pushHistoryIfNew({sum:s.sum, type:s.type, timestamp: Date.now()});
+  }
+  updateHistoryDisplay();
+  alert("Đã thêm dữ liệu mẫu.");
+}
+
+// wire buttons
+document.getElementById('btnPredict').addEventListener('click', predict);
+document.getElementById('btnClear').addEventListener('click', clearHistory);
+document.getElementById('btnSample').addEventListener('click', addSampleData);
+
+// initial UI populate
+updateHistoryDisplay();
+
+</script>
+</body>
+</html>
